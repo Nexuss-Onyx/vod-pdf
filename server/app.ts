@@ -308,14 +308,34 @@ export function createVodPdfApp(store: WorkspaceStore = workspaceStore): Express
       return;
     }
 
-    res.setHeader('Content-Type', 'text/event-stream');
+    req.socket?.setNoDelay?.(true);
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
     res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
     res.flushHeaders();
 
+    const abortController = new AbortController();
+    let clientDisconnected = false;
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        clientDisconnected = true;
+        abortController.abort();
+      }
+    });
+
     const sendSse = (event: string, data: unknown) => {
+      if (clientDisconnected || res.writableEnded || res.destroyed) return;
       res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
     };
+
+    const heartbeat = setInterval(() => {
+      if (clientDisconnected || res.writableEnded || res.destroyed) {
+        clearInterval(heartbeat);
+        return;
+      }
+      res.write(': ping\n\n');
+    }, 12000);
 
     if (!regenerateAssistantId) {
       const attachedMeta = effectiveAttachedFileId
@@ -336,10 +356,16 @@ export function createVodPdfApp(store: WorkspaceStore = workspaceStore): Express
         sessionId,
         userPrompt: prompt,
         attachedFileId: effectiveAttachedFileId,
+        abortSignal: abortController.signal,
         onEvent: (ev) => {
           sendSse(ev.type, ev.payload);
         },
       });
+
+      if (clientDisconnected) {
+        res.end();
+        return;
+      }
 
       const assistantMessage = store.appendMessage({
         sessionId,
@@ -356,6 +382,10 @@ export function createVodPdfApp(store: WorkspaceStore = workspaceStore): Express
       sendSse('done', { message: assistantMessage });
       res.end();
     } catch (err) {
+      if (clientDisconnected) {
+        res.end();
+        return;
+      }
       const errorMsg = err instanceof Error ? err.message : 'Unexpected agent error.';
       const errorMessage = store.appendMessage({
         sessionId,
@@ -368,6 +398,8 @@ export function createVodPdfApp(store: WorkspaceStore = workspaceStore): Express
       }
       sendSse('error', { error: errorMsg, message: errorMessage });
       res.end();
+    } finally {
+      clearInterval(heartbeat);
     }
   });
 

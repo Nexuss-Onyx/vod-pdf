@@ -23,6 +23,7 @@ import {
   saveLocalMeta,
   saveLocalSessionMessages,
 } from './utils/localWorkspaceDb';
+import { createSseBufferParser } from './utils/sseParser';
 import { mergeSessionMessages, mergeWorkspaceSnapshots } from './utils/syncMerge';
 
 const SESSION_STORAGE_KEY = 'vod_pdf_active_session';
@@ -48,6 +49,11 @@ export default function App() {
   const [liveThoughtText, setLiveThoughtText] = useState('');
   const [liveSteps, setLiveSteps] = useState<AgentToolStep[]>([]);
   const [liveText, setLiveText] = useState('');
+  const streamAbortRef = useRef<AbortController | null>(null);
+  const liveTextRef = useRef('');
+  liveTextRef.current = liveText;
+  const liveThoughtRef = useRef('');
+  liveThoughtRef.current = liveThoughtText;
 
   const activeSessionRef = useRef(activeSessionId);
   activeSessionRef.current = activeSessionId;
@@ -318,12 +324,78 @@ export default function App() {
     void flushPendingSyncOps();
   };
 
+  const handleStopStreaming = () => {
+    streamAbortRef.current?.abort();
+  };
+
   const streamChatRequest = async (bodyPayload: Record<string, unknown>) => {
     const targetSessionId = String(bodyPayload.sessionId || activeSessionRef.current);
+    streamAbortRef.current?.abort();
+    const abortController = new AbortController();
+    streamAbortRef.current = abortController;
+
     setIsStreaming(true);
     setLiveThoughtText('');
     setLiveSteps([]);
     setLiveText('');
+
+    let finalizedByServer = false;
+
+    const processSseFrame = (eventType: string, rawData: string) => {
+      if (!rawData) return;
+      const payload = JSON.parse(rawData);
+
+      if (eventType === 'user_message') {
+        const userMsg = payload as ChatMessage;
+        setMessages((prev) => {
+          const next = [...prev, userMsg];
+          void saveLocalSessionMessages(targetSessionId, next);
+          return next;
+        });
+      } else if (eventType === 'thought_delta') {
+        setLiveThoughtText((prev) => prev + String(payload.delta || ''));
+      } else if (eventType === 'tool_update') {
+        const step = payload as AgentToolStep;
+        setLiveSteps((prev) => {
+          const exists = prev.some((s) => s.id === step.id);
+          return exists ? prev.map((s) => (s.id === step.id ? step : s)) : [...prev, step];
+        });
+      } else if (eventType === 'text_delta') {
+        setLiveText((prev) => prev + String(payload.delta || ''));
+      } else if (eventType === 'done') {
+        finalizedByServer = true;
+        const assistantMsg = payload.message as ChatMessage;
+        setLiveThoughtText('');
+        setLiveSteps([]);
+        setLiveText('');
+        setMessages((prev) => {
+          const next = [...prev, assistantMsg];
+          void saveLocalSessionMessages(targetSessionId, next);
+          return next;
+        });
+        if (assistantMsg.attachments && assistantMsg.attachments.length > 0) {
+          const latest = assistantMsg.attachments[assistantMsg.attachments.length - 1];
+          setViewerFile(latest);
+          for (const att of assistantMsg.attachments) {
+            void prefetchFileToLocalCache(att.id);
+          }
+        }
+        void syncWorkspaceWithCloud();
+      } else if (eventType === 'error') {
+        finalizedByServer = true;
+        setLiveThoughtText('');
+        setLiveSteps([]);
+        setLiveText('');
+        if (payload.message) {
+          const errMsg = payload.message as ChatMessage;
+          setMessages((prev) => {
+            const next = [...prev, errMsg];
+            void saveLocalSessionMessages(targetSessionId, next);
+            return next;
+          });
+        }
+      }
+    };
 
     try {
       // Ensure session exists on server before streaming if created optimistically offline
@@ -331,8 +403,12 @@ export default function App() {
 
       const response = await fetch('/api/chat/stream', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'text/event-stream',
+        },
         body: JSON.stringify(bodyPayload),
+        signal: abortController.signal,
       });
 
       if (!response.ok || !response.body) {
@@ -342,92 +418,65 @@ export default function App() {
 
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
-      let buffer = '';
+      const parser = createSseBufferParser();
 
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-
-        const frames = buffer.split('\n\n');
-        buffer = frames.pop() ?? '';
-
-        for (const frame of frames) {
-          const lines = frame.split('\n');
-          let eventType = 'message';
-          let dataLine = '';
-          for (const line of lines) {
-            if (line.startsWith('event: ')) {
-              eventType = line.slice(7).trim();
-            } else if (line.startsWith('data: ')) {
-              dataLine = line.slice(6);
-            }
-          }
-          if (!dataLine) continue;
-
-          const payload = JSON.parse(dataLine);
-          if (eventType === 'user_message') {
-            const userMsg = payload as ChatMessage;
-            setMessages((prev) => {
-              const next = [...prev, userMsg];
-              void saveLocalSessionMessages(targetSessionId, next);
-              return next;
-            });
-          } else if (eventType === 'thought_delta') {
-            setLiveThoughtText((prev) => prev + String(payload.delta || ''));
-          } else if (eventType === 'tool_update') {
-            const step = payload as AgentToolStep;
-            setLiveSteps((prev) => {
-              const exists = prev.some((s) => s.id === step.id);
-              return exists ? prev.map((s) => (s.id === step.id ? step : s)) : [...prev, step];
-            });
-          } else if (eventType === 'text_delta') {
-            setLiveText((prev) => prev + String(payload.delta || ''));
-          } else if (eventType === 'done') {
-            const assistantMsg = payload.message as ChatMessage;
-            setMessages((prev) => {
-              const next = [...prev, assistantMsg];
-              void saveLocalSessionMessages(targetSessionId, next);
-              return next;
-            });
-            if (assistantMsg.attachments && assistantMsg.attachments.length > 0) {
-              const latest = assistantMsg.attachments[assistantMsg.attachments.length - 1];
-              setViewerFile(latest);
-              for (const att of assistantMsg.attachments) {
-                void prefetchFileToLocalCache(att.id);
-              }
-            }
-            void syncWorkspaceWithCloud();
-          } else if (eventType === 'error') {
-            if (payload.message) {
-              const errMsg = payload.message as ChatMessage;
-              setMessages((prev) => {
-                const next = [...prev, errMsg];
-                void saveLocalSessionMessages(targetSessionId, next);
-                return next;
-              });
-            }
-          }
+        const chunkText = decoder.decode(value, { stream: true });
+        for (const frame of parser.push(chunkText)) {
+          processSseFrame(frame.event, frame.data);
         }
       }
+
+      const tail = decoder.decode();
+      if (tail) {
+        for (const frame of parser.push(tail)) {
+          processSseFrame(frame.event, frame.data);
+        }
+      }
+      for (const frame of parser.flush()) {
+        processSseFrame(frame.event, frame.data);
+      }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Streaming connection failed.';
-      setMessages((prev) => {
-        const next = [
-          ...prev,
-          {
-            id: `err_${Date.now()}`,
+      if (err instanceof Error && err.name === 'AbortError') {
+        if (!finalizedByServer && (liveTextRef.current.trim() || liveThoughtRef.current.trim())) {
+          const stoppedMsg: ChatMessage = {
+            id: `stopped_${Date.now()}`,
             sessionId: targetSessionId,
-            role: 'assistant' as const,
-            content: `Unable to complete the request: ${msg}`,
+            role: 'assistant',
+            content: liveTextRef.current.trim() || 'Generation stopped.',
+            thoughtText: liveThoughtRef.current.trim() || undefined,
             createdAt: new Date().toISOString(),
-            error: msg,
-          },
-        ];
-        void saveLocalSessionMessages(targetSessionId, next);
-        return next;
-      });
+          };
+          setMessages((prev) => {
+            const next = [...prev, stoppedMsg];
+            void saveLocalSessionMessages(targetSessionId, next);
+            return next;
+          });
+        }
+      } else {
+        const msg = err instanceof Error ? err.message : 'Streaming connection failed.';
+        setMessages((prev) => {
+          const next = [
+            ...prev,
+            {
+              id: `err_${Date.now()}`,
+              sessionId: targetSessionId,
+              role: 'assistant' as const,
+              content: `Unable to complete the request: ${msg}`,
+              createdAt: new Date().toISOString(),
+              error: msg,
+            },
+          ];
+          void saveLocalSessionMessages(targetSessionId, next);
+          return next;
+        });
+      }
     } finally {
+      if (streamAbortRef.current === abortController) {
+        streamAbortRef.current = null;
+      }
       setIsStreaming(false);
       setLiveThoughtText('');
       setLiveSteps([]);
@@ -514,6 +563,7 @@ export default function App() {
                 });
               }}
               onSendMessage={handleSendMessage}
+            onStopStreaming={handleStopStreaming}
               onRegenerateMessage={handleRegenerateMessage}
               onOpenFile={(file) => setViewerFile(file)}
               onViewAllFiles={() => setIsAllFilesOpen(true)}
